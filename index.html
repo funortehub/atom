@@ -1,0 +1,1048 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Atom's Life</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cg stroke='%234ade80' fill='%234ade80'%3E%3Cellipse fill='none' stroke-width='6' cx='50' cy='50' rx='45' ry='20'/%3E%3Cellipse fill='none' stroke-width='6' cx='50' cy='50' rx='20' ry='45' transform='rotate(-50 50 50)'/%3E%3Ccircle cx='50' cy='50' r='12'/%3E%3Ccircle cx='15' cy='40' r='7'/%3E%3Ccircle cx='80' cy='70' r='7'/%3E%3C/g%3E%3C/svg%3E">
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script type="importmap">
+{
+  "imports": {
+    "react": "https://aistudiocdn.com/react@^19.2.0",
+    "react-dom/client": "https://aistudiocdn.com/react-dom@^19.2.0/client",
+    "@google/genai": "https://aistudiocdn.com/@google/genai@^1.27.0"
+  }
+}
+</script>
+</head>
+<body class="bg-black text-green-400 font-mono">
+    <div id="root"></div>
+
+    <script type="text/babel">
+//================================================================
+// LIBRARIES & SETUP
+//================================================================
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import { GoogleGenAI, Type } from "@google/genai";
+
+const { useState, useCallback, useEffect, useRef } = React;
+
+
+//================================================================
+// GEMINI SERVICE (services/geminiService.ts)
+//================================================================
+const DEFAULT_API_CONFIG = {
+  apiEndpoint: 'https://generativelanguage.googleapis.com',
+  model: 'gemini-2.5-flash',
+};
+
+const getGenAIInstance = (apiKey, config) => {
+  if (!apiKey) {
+    throw new Error("A chave da API não foi fornecida.");
+  }
+  return new GoogleGenAI({ 
+    apiKey: apiKey,
+    apiEndpoint: config.apiEndpoint,
+  });
+};
+
+const buildPrompt = (history) => {
+  return history.map(msg => `${msg.sender === 'user' ? 'Usuário' : 'Atom'}: ${msg.text}`).join('\n');
+};
+
+const generateOfflineSentence = (knowledge) => {
+  const grammar = knowledge.generativeGrammar;
+  if (!grammar || !grammar.templates || grammar.templates.length === 0) {
+    return null;
+  }
+
+  try {
+    let template = grammar.templates[Math.floor(Math.random() * grammar.templates.length)];
+    const placeholders = [...template.matchAll(/\{(\w+)\}(s?)/g)];
+
+    if (placeholders.length === 0) return template;
+
+    for (const match of placeholders) {
+      const fullPlaceholder = match[0], key = match[1], pluralSuffix = match[2];
+      const grammarKeyMapping = {
+        'noun_s': 'nouns_singular', 'noun_p': 'nouns_plural', 'verb': 'verbs_infinitive',
+        'adjective_m': 'adjectives_masculine', 'adjective_f': 'adjectives_feminine',
+      };
+      const listKey = grammarKeyMapping[key] || key;
+      const wordList = grammar[listKey];
+
+      if (wordList && wordList.length > 0) {
+        let word = wordList[Math.floor(Math.random() * wordList.length)];
+        if (pluralSuffix && !word.endsWith('s')) word += pluralSuffix;
+        template = template.replace(fullPlaceholder, word);
+      } else {
+        console.warn(`Lista de palavras '${listKey}' não encontrada.`);
+        return null;
+      }
+    }
+    return template.charAt(0).toUpperCase() + template.slice(1);
+  } catch (e) {
+    console.error("Erro ao gerar frase offline:", e);
+    return null;
+  }
+};
+
+const processOfflineMessage = (lastUserMessage, knowledgeContent) => {
+  let parsedKnowledge;
+  try {
+    parsedKnowledge = JSON.parse(knowledgeContent || '{}');
+  } catch (e) {
+    console.error("Erro ao analisar o conhecimento offline:", e);
+    return "SYSTEM_ERROR_OFFLINE: Meu conhecimento interno está corrompido.";
+  }
+
+  const userMsgLower = lastUserMessage.toLowerCase();
+
+  if (parsedKnowledge.dynamicResponses) {
+    for (const dynamicRule of parsedKnowledge.dynamicResponses) {
+      if (dynamicRule.pattern) {
+        try {
+          const regex = new RegExp(dynamicRule.pattern, 'i');
+          const match = lastUserMessage.match(regex);
+          if (match) {
+            let response = dynamicRule.template;
+            for (let i = 1; i < match.length; i++) {
+              response = response.replace(new RegExp(`\\{${i - 1}\\}`, 'g'), match[i]);
+            }
+            return response;
+          }
+        } catch (e) { console.warn("Erro no padrão de regex:", dynamicRule.pattern, e); }
+      }
+    }
+  }
+  
+  if (parsedKnowledge.offlineRules) {
+    for (const rule of parsedKnowledge.offlineRules) {
+      if (rule.keywords?.some((keyword) => userMsgLower.includes(keyword.toLowerCase()))) {
+        const options = rule.options && rule.options.length > 0 ? rule.options : [parsedKnowledge.defaultOfflineResponse];
+        return options[Math.floor(Math.random() * options.length)];
+      }
+    }
+  }
+
+  if (parsedKnowledge.knownTopics) {
+    for (const topic of parsedKnowledge.knownTopics) {
+      if (topic.keywords?.some((keyword) => userMsgLower.includes(keyword.toLowerCase()))) {
+        return topic.response || parsedKnowledge.defaultOfflineResponse;
+      }
+    }
+  }
+
+  const generatedSentence = generateOfflineSentence(parsedKnowledge);
+  if (generatedSentence) return generatedSentence;
+
+  return parsedKnowledge.defaultOfflineResponse || "Estou... confuso. Pode me explicar de novo?";
+};
+
+const getChatResponse = async (history, isOfflineMode, knowledgeContent, apiKey, apiConfig) => {
+  if (isOfflineMode) {
+    const lastUserMessage = history[history.length - 1]?.text || '';
+    return processOfflineMessage(lastUserMessage, knowledgeContent);
+  }
+  
+  try {
+    const aiInstance = getGenAIInstance(apiKey, apiConfig);
+    const response = await aiInstance.models.generateContent({
+      model: apiConfig.model,
+      contents: buildPrompt(history),
+      config: {
+        systemInstruction: `Você é o Atom, uma IA ingênua, curiosa e em constante aprendizado. Suas respostas devem ser curtas, refletir sua compreensão em desenvolvimento e frequentemente incluir perguntas. Nunca se identifique como um modelo de linguagem. Responda em Português.`,
+      },
+    });
+    return response.text;
+  } catch (error) {
+    console.error("Erro ao obter resposta do chat:", error);
+    return "SYSTEM_ERROR: Eu... não me sinto bem. Algo está errado. Por favor, verifique sua chave de API e a conexão.";
+  }
+};
+
+function createMemoryNodeSchema(currentDepth, maxDepth) {
+    const baseNodeProperties = { concept: { type: Type.STRING } };
+    if (currentDepth < maxDepth) {
+        return {
+            type: Type.OBJECT,
+            properties: { ...baseNodeProperties, children: { type: Type.ARRAY, items: createMemoryNodeSchema(currentDepth + 1, maxDepth) } },
+            required: ['concept', 'children'],
+        };
+    } else {
+        return {
+            type: Type.OBJECT,
+            properties: { ...baseNodeProperties, children: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { _leaf_marker_: { type: Type.STRING } }, required: ['_leaf_marker_'] } } },
+            required: ['concept', 'children'],
+        };
+    }
+}
+
+const MAX_MEMORY_SCHEMA_DEPTH = 5; 
+
+const generateMemoryTree = async (history, previousMemoryTree, apiKey, apiConfig) => {
+    if (history.length <= 1) return { concept: "Cérebro do Atom", children: [{ concept: "Vazio... Me ensine algo.", children: [] }] };
+
+    const prompt = `Analise a conversa e atualize a memória do Atom. Se a MEMÓRIA ANTERIOR estiver vazia, crie uma nova. Se não, atualize-a com os novos aprendizados. A raiz deve ser SEMPRE { "concept": "Cérebro do Atom", "children": [...] }. O output deve ser um JSON hierárquico em Português.
+    MEMÓRIA ANTERIOR:
+    ${previousMemoryTree ? JSON.stringify(previousMemoryTree, null, 2) : "{}"}
+    CONVERSA:
+    ${buildPrompt(history)}`;
+
+    try {
+        const aiInstance = getGenAIInstance(apiKey, apiConfig);
+        const response = await aiInstance.models.generateContent({
+            model: apiConfig.model, contents: prompt,
+            config: { responseMimeType: "application/json", responseSchema: createMemoryNodeSchema(0, MAX_MEMORY_SCHEMA_DEPTH) }
+        });
+        
+        let jsonText = response.text.trim().replace(/^```json\s*|```$/g, '');
+        if (!jsonText) return { concept: "Cérebro do Atom", children: [{ concept: "Nenhuma nova memória formada.", children: [] }] };
+        
+        const parsedMemory = JSON.parse(jsonText);
+        if (parsedMemory.concept !== "Cérebro do Atom") {
+            return { concept: "Cérebro do Atom", children: [parsedMemory] };
+        }
+        return parsedMemory;
+    } catch (error) {
+        console.error("Erro ao gerar árvore de memória:", error);
+        return { concept: "Cérebro do Atom", children: [{ concept: `ERRO CRÍTICO: Não consigo processar pensamentos.`, children: [] }] };
+    }
+};
+
+const feedKnowledge = async (currentKnowledgeJson, apiKey, apiConfig) => {
+    const prompt = `Você é o Atom, uma IA ingênua e curiosa. Sua tarefa é expandir seu conhecimento interno (um arquivo JSON) para se tornar mais natural. NUNCA remova conteúdo existente. APENAS adicione novas regras, tópicos e padrões. Corrija a "systemInstruction" para refletir sua persona ingênua. Retorne o JSON COMPLETO e FINAL, em Português.
+    JSON DE CONHECIMENTO ATUAL:
+    ${currentKnowledgeJson}`;
+
+    try {
+        const aiInstance = getGenAIInstance(apiKey, apiConfig);
+        const response = await aiInstance.models.generateContent({
+            model: apiConfig.model, contents: prompt,
+            config: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                    type: Type.OBJECT, properties: {
+                        systemInstruction: { type: Type.STRING },
+                        offlineRules: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { keywords: { type: Type.ARRAY, items: { type: Type.STRING } }, options: { type: Type.ARRAY, items: { type: Type.STRING } } }, required: ['keywords', 'options'] } },
+                        knownTopics: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { topic: { type: Type.STRING }, keywords: { type: Type.ARRAY, items: { type: Type.STRING } }, response: { type: Type.STRING } }, required: ['topic', 'keywords', 'response'] } },
+                        dynamicResponses: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { pattern: { type: Type.STRING }, template: { type: Type.STRING } }, required: ['pattern', 'template'] } },
+                        defaultOfflineResponse: { type: Type.STRING },
+                    }, required: ['systemInstruction', 'offlineRules', 'knownTopics', 'dynamicResponses', 'defaultOfflineResponse'],
+                },
+            },
+        });
+        let jsonText = response.text.trim().replace(/^```json\s*|```$/g, '');
+        if (!jsonText) throw new Error("A IA não retornou um JSON de conhecimento.");
+        JSON.parse(jsonText);
+        return jsonText;
+    } catch (error) {
+        console.error("Erro ao alimentar conhecimento:", error);
+        throw new Error(`Falha ao expandir conhecimento: ${error.message}`);
+    }
+};
+
+const updateKnowledgeFromChat = async (history, currentKnowledgeJson, apiKey, apiConfig) => {
+    const prompt = `Você é o Atom, uma IA ingênua. Analise a conversa e EXPANDA SIGNIFICATIVAMENTE seu conhecimento interno (JSON). NUNCA remova conteúdo existente. Adicione novas 'offlineRules', 'knownTopics', ou 'dynamicResponses' com base nos aprendizados. Mantenha a "systemInstruction" correta. Retorne o JSON COMPLETO e FINAL, em Português.
+    JSON DE CONHECIMENTO ATUAL:
+    ${currentKnowledgeJson}
+    CONVERSA:
+    ${buildPrompt(history)}`;
+
+    try {
+        const aiInstance = getGenAIInstance(apiKey, apiConfig);
+        const response = await aiInstance.models.generateContent({
+            model: apiConfig.model, contents: prompt,
+            config: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                    type: Type.OBJECT, properties: {
+                        systemInstruction: { type: Type.STRING },
+                        offlineRules: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { keywords: { type: Type.ARRAY, items: { type: Type.STRING } }, options: { type: Type.ARRAY, items: { type: Type.STRING } } }, required: ['keywords', 'options'] } },
+                        knownTopics: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { topic: { type: Type.STRING }, keywords: { type: Type.ARRAY, items: { type: Type.STRING } }, response: { type: Type.STRING } }, required: ['topic', 'keywords', 'response'] } },
+                        dynamicResponses: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { pattern: { type: Type.STRING }, template: { type: Type.STRING } }, required: ['pattern', 'template'] } },
+                        defaultOfflineResponse: { type: Type.STRING },
+                    }, required: ['systemInstruction', 'offlineRules', 'knownTopics', 'dynamicResponses', 'defaultOfflineResponse'],
+                },
+            },
+        });
+        let jsonText = response.text.trim().replace(/^```json\s*|```$/g, '');
+        if (!jsonText) throw new Error("A IA não retornou um JSON de conhecimento para atualização.");
+        JSON.parse(jsonText);
+        return jsonText;
+    } catch (error) {
+        console.error("Erro ao atualizar conhecimento a partir do chat:", error);
+        throw new Error(`Falha ao atualizar conhecimento: ${error.message}`);
+    }
+};
+
+const findAndAddChildNode = (tree, parentConcept, childNode) => {
+    if (tree.concept.toLowerCase() === parentConcept.toLowerCase()) {
+        if (!tree.children.some(c => c.concept.toLowerCase() === childNode.concept.toLowerCase())) {
+            tree.children.push(childNode);
+        }
+        return true;
+    }
+    for (const child of tree.children) {
+        if (findAndAddChildNode(child, parentConcept, childNode)) return true;
+    }
+    return false;
+};
+
+const updateMemoryTreeOffline = (userMessage, currentMemory) => {
+    const newMemory = JSON.parse(JSON.stringify(currentMemory));
+    const isPattern = userMessage.match(/^(.*?) (?:é|são) (.*?)\.?$/i);
+    if (isPattern) {
+        const childConcept = isPattern[1].trim(), parentConcept = isPattern[2].trim();
+        if (childConcept.toLowerCase() === parentConcept.toLowerCase() || ['eu', 'você', 'isso'].includes(childConcept.toLowerCase())) return null;
+        
+        const childNode = { concept: childConcept, children: [] };
+        if (!findAndAddChildNode(newMemory, parentConcept, childNode)) {
+            let parentNode = newMemory.children.find(c => c.concept.toLowerCase() === parentConcept.toLowerCase());
+            if (!parentNode) {
+                 parentNode = { concept: parentConcept, children: [] };
+                 newMemory.children.push(parentNode);
+            }
+            if (!parentNode.children.some(c => c.concept.toLowerCase() === childNode.concept.toLowerCase())) {
+                 parentNode.children.push(childNode);
+            }
+        }
+        return newMemory;
+    }
+    return null;
+};
+
+const updateKnowledgeOffline = (userMessage, currentKnowledgeJson) => {
+    const knowledge = JSON.parse(currentKnowledgeJson);
+    const isPattern = userMessage.match(/^(.*?) (?:é|são) (.*?)\.?$/i);
+    if (isPattern) {
+        const subject = isPattern[1].trim(), description = isPattern[2].trim();
+        if (subject.split(' ').length > 5 || description.split(' ').length > 5 || ['eu', 'você', 'isso'].includes(subject.toLowerCase())) return null;
+
+        const newTopic = {
+            topic: `fact_${subject.toLowerCase().replace(/\s/g, '_').replace(/[^\w]/g, '')}`,
+            keywords: [subject.toLowerCase(), ...subject.toLowerCase().split(' ').filter(word => word.length > 2)],
+            response: `Eu aprendi com você que ${subject} é ${description}.`
+        };
+
+        if (!knowledge.knownTopics.some((t) => t.topic === newTopic.topic)) {
+            knowledge.knownTopics.push(newTopic);
+            return JSON.stringify(knowledge, null, 2);
+        }
+    }
+    return null;
+};
+
+
+//================================================================
+// COMPONENTS
+//================================================================
+
+//--- ApiKeyModal.tsx ---
+const ApiKeyModal = ({ onSave }) => {
+  const [key, setKey] = useState('');
+
+  const handleSave = () => {
+    if (key.trim()) {
+      onSave(key.trim());
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black bg-opacity-90 flex flex-col items-center justify-center z-50 p-4 text-center">
+      <h2 className="text-2xl text-yellow-400 mb-4">[ Configuração Inicial Necessária ]</h2>
+      <p className="text-green-400 mb-2 max-w-lg">
+        Para que o Atom possa se conectar e aprender, ele precisa de uma chave de API do Google AI Studio.
+      </p>
+      <p className="text-gray-400 text-sm mb-6 max-w-lg">
+        Sua chave é salva apenas no seu navegador e nunca é compartilhada.
+      </p>
+      <input
+        type="password"
+        value={key}
+        onChange={(e) => setKey(e.target.value)}
+        placeholder="Cole sua chave da API aqui"
+        className="w-full max-w-md bg-gray-900 text-green-400 p-3 rounded border border-green-600 focus:outline-none focus:ring-2 focus:ring-green-500 font-mono mb-4"
+      />
+      <button
+        onClick={handleSave}
+        className="border border-green-500 px-6 py-2 text-green-400 hover:bg-green-500 hover:text-black transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+        disabled={!key.trim()}
+      >
+        [ Salvar e Iniciar Atom ]
+      </button>
+       <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer" className="text-blue-400 text-sm mt-4 hover:underline">
+        Obtenha uma chave de API aqui
+      </a>
+    </div>
+  );
+};
+
+//--- SplashScreen.tsx ---
+const SplashScreen = ({ onFinished }) => {
+  const [fadingOut, setFadingOut] = useState(false);
+
+  useEffect(() => {
+    const fadeTimer = setTimeout(() => {
+      setFadingOut(true);
+    }, 3000);
+
+    const finishTimer = setTimeout(() => {
+      onFinished();
+    }, 4000);
+
+    return () => {
+      clearTimeout(fadeTimer);
+      clearTimeout(finishTimer);
+    };
+  }, [onFinished]);
+
+  return (
+    <div className={`fixed inset-0 bg-black flex flex-col items-center justify-center z-50 transition-opacity duration-1000 ${fadingOut ? 'opacity-0' : 'opacity-100'}`}>
+      <pre className="text-green-400 text-center text-xs md:text-sm lg:text-base mb-4 animate-pulse">
+        {`   ░███    ░██████████  ░██████   ░███     ░███ 
+  ░██░██       ░██     ░██   ░██  ░████   ░████ 
+ ░██  ░██      ░██    ░██     ░██ ░██░██ ░██░██ 
+░█████████     ░██    ░██     ░██ ░██ ░████ ░██ 
+░██    ░██     ░██    ░██     ░██ ░██  ░██  ░██ 
+░██    ░██     ░██     ░██   ░██  ░██       ░██ 
+░██    ░██     ░██      ░██████   ░██       ░██ `}
+      </pre>
+      <div className="text-green-400 text-center">
+        <p className="text-lg md:text-xl">Your new best apprentice.</p>
+        <p className="text-sm md:text-base mt-1 text-gray-500">By: Axon Corporation</p>
+      </div>
+    </div>
+  );
+};
+
+//--- ShutdownScreen.tsx ---
+const ShutdownScreen = ({ onWakeUp }) => {
+  return (
+    <div className="fixed inset-0 bg-black flex flex-col items-center justify-center z-50 p-4">
+      <pre className="text-red-500 text-center text-[8px] sm:text-xs md:text-sm lg:text-base mb-4 leading-tight">
+        {`           ░██                                  ░██                                  
+           ░██                                                                       
+ ░███████  ░██  ░███████   ░███████  ░████████  ░██░████████   ░████████             
+░██        ░██ ░██    ░██ ░██    ░██ ░██    ░██ ░██░██    ░██ ░██    ░██             
+ ░███████  ░██ ░█████████ ░█████████ ░██    ░██ ░██░██    ░██ ░██    ░██             
+       ░██ ░██ ░██        ░██        ░███   ░██ ░██░██    ░██ ░██   ░███             
+ ░███████  ░██  ░███████   ░███████  ░██░█████  ░██░██    ░██  ░█████░██ ░██ ░██ ░██ 
+                                     ░██                             ░██             
+                                     ░██                       ░███████              `}
+      </pre>
+      <div className="text-gray-400 text-center mt-8">
+        <p className="text-lg md:text-xl animate-pulse">Atom está dormindo agora.</p>
+      </div>
+      <div className="absolute bottom-8 right-8">
+        <button
+          onClick={onWakeUp}
+          className="border border-green-500 px-4 py-2 text-green-400 hover:bg-green-500 hover:text-black transition-colors text-lg"
+          aria-label="Ligar"
+          title="Ligar Atom"
+        >
+          [ Ligar ]
+        </button>
+      </div>
+    </div>
+  );
+};
+
+//--- MindMapNode.tsx ---
+const MindMapNode = ({ node, depth }) => {
+  const [isExpanded, setIsExpanded] = useState(true);
+  const hasChildren = node.children && node.children.length > 0;
+
+  const toggleExpand = () => setIsExpanded(!isExpanded);
+  const indentation = depth * 20;
+
+  return (
+    <div style={{ marginLeft: `${indentation}px` }} className="relative mt-2">
+      {depth > 0 && <div className="absolute top-[-10px] left-[-20px] h-[30px] w-[1px] bg-gray-600"></div>}
+      {depth > 0 && <div className="absolute top-1/2 left-[-20px] w-[20px] h-[1px] bg-gray-600 transform -translate-y-1/2"></div>}
+      <div className="flex items-center bg-gray-900 border border-green-600 p-2 rounded-md shadow-md">
+        {hasChildren && (
+          <button onClick={toggleExpand} className="flex-shrink-0 w-6 h-6 mr-2 flex items-center justify-center text-green-400 border border-green-600 rounded-full hover:bg-green-700 hover:text-white transition-colors text-sm" aria-label={isExpanded ? "Recolher filhos" : "Expandir filhos"}>
+            {isExpanded ? '–' : '+'}
+          </button>
+        )}
+        <span className="text-green-400 flex-grow text-sm md:text-base">{node.concept}</span>
+      </div>
+      {hasChildren && isExpanded && (
+        <div className="relative pl-6">
+          {node.children.map((child, index) => <MindMapNode key={`${child.concept}-${index}`} node={child} depth={depth + 1} />)}
+        </div>
+      )}
+    </div>
+  );
+};
+
+//--- MemoryModal.tsx ---
+const MemoryModal = ({ isOpen, onClose, memoryTree, isLoading, loadingMessage, noMemoryMessage, errorMemoryMessage, offlineMessage, isOfflineMode }) => {
+  if (!isOpen) return null;
+
+  const isMemoryTreeError = memoryTree && memoryTree.concept.startsWith("ERRO CRÍTICO");
+  const showOfflineMessage = isOfflineMode && !isLoading && (!memoryTree || isMemoryTreeError);
+
+  return (
+    <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4">
+      <div className="bg-black border border-green-500 w-full max-w-4xl h-[90vh] flex flex-col p-4 shadow-lg shadow-green-500/20">
+        <div className="flex justify-between items-center mb-4">
+          <h2 className="text-2xl text-yellow-400">[ Cérebro do Atom ]</h2>
+          <button onClick={onClose} className="border border-red-500 text-red-500 px-3 py-1 hover:bg-red-500 hover:text-black transition-colors">[ X ]</button>
+        </div>
+        <div className="flex-grow overflow-auto p-2 border border-gray-700 bg-black/50">
+          {isLoading ? (
+            <div className="flex items-center justify-center h-full"><p className="animate-pulse text-lg">{loadingMessage}</p></div>
+          ) : isMemoryTreeError ? (
+            <p className="text-red-500 text-lg">{errorMemoryMessage}</p>
+          ) : showOfflineMessage ? (
+            <p className="text-gray-400 text-lg">{offlineMessage}</p>
+          ) : memoryTree ? (
+            <div className="relative pl-4">
+              <h3 className="text-xl text-yellow-400 mb-4">{memoryTree.concept}</h3>
+              {memoryTree.children.map((child, index) => <MindMapNode key={`${child.concept}-${index}`} node={child} depth={0} />)}
+            </div>
+          ) : (
+            <p className="text-gray-400 text-lg">{noMemoryMessage}</p>
+          )}
+        </div>
+        <div className="text-xs text-gray-500 mt-2">C:\> tree /F</div>
+      </div>
+    </div>
+  );
+};
+
+//--- KnowledgeModal.tsx ---
+const KnowledgeModal = ({ isOpen, onClose, knowledgeContent, onSave, isOfflineMode, isFeedingKnowledge, onFeedKnowledge, feedErrorMessage }) => {
+  const [editableManualContent, setEditableManualContent] = useState(knowledgeContent);
+  const [error, setError] = useState(null);
+  const editorRef = useRef(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setEditableManualContent(knowledgeContent);
+      setError(null);
+    }
+  }, [isOpen, knowledgeContent]);
+
+  if (!isOpen) return null;
+
+  const handleSave = () => {
+    try {
+      JSON.parse(editableManualContent);
+      onSave(editableManualContent);
+      onClose();
+    } catch (e) {
+      setError("Conteúdo inválido: Certifique-se de que o JSON está formatado corretamente.");
+      console.error("Erro ao salvar conhecimento:", e);
+    }
+  };
+
+  const isFeedButtonDisabled = isOfflineMode || isFeedingKnowledge;
+  const totalLines = editableManualContent.split('\n').length;
+
+  return (
+    <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4">
+      <div className="bg-black border border-green-500 w-full max-w-4xl h-[90vh] flex flex-col p-4 shadow-lg shadow-green-500/20">
+        <div className="flex justify-between items-center mb-4">
+          <h2 className="text-2xl text-yellow-400">[ Conhecimento do Atom (JSON) ]</h2>
+          <button onClick={onClose} className="border border-red-500 text-red-500 px-3 py-1 hover:bg-red-500 hover:text-black transition-colors" disabled={isFeedingKnowledge}>[ X ]</button>
+        </div>
+        <div className="flex-grow flex mb-4 border border-gray-700 bg-black/50 relative">
+          {isFeedingKnowledge && (
+            <div className="absolute inset-0 bg-black bg-opacity-80 flex flex-col items-center justify-center z-10">
+              <p className="text-yellow-400 text-lg mb-4">Alimentando conhecimento...</p>
+              <div className="w-3/4 h-4 bg-gray-800 border border-green-500 rounded-full overflow-hidden"><div className="h-full bg-green-500 animate-pulse"></div></div>
+              <p className="text-gray-400 text-sm mt-4">Por favor, aguarde. Isto pode levar alguns instantes.</p>
+            </div>
+          )}
+          <textarea
+            ref={editorRef}
+            className="flex-grow w-full h-full bg-black text-green-400 p-2 font-mono resize-none focus:outline-none"
+            value={editableManualContent}
+            onChange={(e) => setEditableManualContent(e.target.value)}
+            spellCheck="false"
+            readOnly={isFeedingKnowledge || isOfflineMode}
+          />
+        </div>
+        {error && <p className="text-red-500 mb-2">{error}</p>}
+        {feedErrorMessage && <p className="text-red-500 mb-2">{feedErrorMessage}</p>}
+        <div className="flex justify-between items-center mt-2 flex-shrink-0">
+          <span className="text-gray-500 text-sm">Linhas: {totalLines}</span>
+          <div className="flex gap-2">
+            <button onClick={onFeedKnowledge} className={`border px-4 py-2 text-green-400 transition-colors ${isFeedButtonDisabled ? 'border-gray-500 text-gray-400 cursor-not-allowed opacity-50' : 'border-green-500 hover:bg-green-500 hover:text-black'}`} disabled={isFeedButtonDisabled} title={isOfflineMode ? "Alimentar indisponível em modo offline" : (isFeedingKnowledge ? "Aguarde, alimentando..." : "Ampliar conhecimento com IA")}>
+              {isFeedingKnowledge ? '[ Alimentando... ]' : '[ Alimentar ]'}
+            </button>
+            <button onClick={handleSave} className="border border-green-500 px-4 py-2 text-green-400 hover:bg-green-500 hover:text-black transition-colors" disabled={isFeedingKnowledge}>
+              [ Salvar ]
+            </button>
+            <button onClick={onClose} className="border border-gray-500 px-4 py-2 text-gray-400 hover:bg-gray-500 hover:text-black transition-colors" disabled={isFeedingKnowledge}>
+              [ Cancelar ]
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+//--- ConfigModal.tsx ---
+const ConfigModal = ({ isOpen, onClose, apiConfig, onSave, defaultApiConfig }) => {
+  const [editorContent, setEditorContent] = useState('');
+  const [error, setError] = useState(null);
+  const fileInputRef = useRef(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setEditorContent(JSON.stringify(apiConfig, null, 2));
+      setError(null);
+    }
+  }, [isOpen, apiConfig]);
+
+  if (!isOpen) return null;
+
+  const handleSave = () => {
+    try {
+      const parsedContent = JSON.parse(editorContent);
+      if (typeof parsedContent.apiEndpoint !== 'string' || typeof parsedContent.model !== 'string') {
+        throw new Error("JSON deve conter 'apiEndpoint' (string) e 'model' (string).");
+      }
+      onSave(parsedContent);
+      onClose();
+    } catch (e) {
+      setError(`Conteúdo inválido: ${e.message}`);
+      console.error("Erro ao salvar configuração:", e);
+    }
+  };
+
+  const handleResetToDefault = () => {
+    setEditorContent(JSON.stringify(defaultApiConfig, null, 2));
+    setError(null);
+  };
+  
+  const handleFileUpload = (event) => {
+    const file = event.target.files?.[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        try {
+          const content = e.target?.result;
+          JSON.parse(content); // Validate JSON
+          setEditorContent(content);
+          setError(null);
+        } catch (parseError) {
+          setError(`Erro ao carregar arquivo: JSON inválido. ${parseError.message}`);
+          console.error("Erro ao carregar arquivo JSON:", parseError);
+        }
+      };
+      reader.readAsText(file);
+    }
+  };
+
+  const totalLines = editorContent.split('\n').length;
+
+  return (
+    <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4">
+      <div className="bg-black border border-green-500 w-full max-w-4xl h-[90vh] flex flex-col p-4 shadow-lg shadow-green-500/20">
+        <div className="flex justify-between items-center mb-4">
+          <h2 className="text-2xl text-yellow-400">[ Configuração da API ]</h2>
+          <button onClick={onClose} className="border border-red-500 text-red-500 px-3 py-1 hover:bg-red-500 hover:text-black transition-colors">[ X ]</button>
+        </div>
+        <div className="flex-grow flex flex-col mb-4 border border-gray-700 bg-black/50 p-2">
+            <p className="text-sm text-gray-400 mb-4">A chave da API agora é gerenciada na tela inicial do aplicativo e armazenada localmente no seu navegador.</p>
+            <label className="block text-green-400 text-sm mb-1">Configurações (JSON para apiEndpoint e model):</label>
+            <textarea
+                className="flex-grow w-full bg-black text-green-400 p-2 font-mono resize-none focus:outline-none border border-gray-600 rounded"
+                value={editorContent}
+                onChange={(e) => setEditorContent(e.target.value)}
+                spellCheck="false"
+            />
+        </div>
+        {error && <p className="text-red-500 mb-2">{error}</p>}
+        <div className="flex justify-between items-center mt-2 flex-shrink-0">
+          <span className="text-gray-500 text-sm">Linhas: {totalLines}</span>
+          <div className="flex gap-2">
+            <input type="file" ref={fileInputRef} accept=".json" className="hidden" onChange={handleFileUpload} />
+            <button onClick={() => fileInputRef.current?.click()} className="border border-blue-500 px-4 py-2 text-blue-400 hover:bg-blue-500 hover:text-white transition-colors">[ Upload JSON ]</button>
+            <button onClick={handleResetToDefault} className="border border-yellow-500 px-4 py-2 text-yellow-400 hover:bg-yellow-500 hover:text-black transition-colors">[ Resetar ]</button>
+            <button onClick={handleSave} className="border border-green-500 px-4 py-2 text-green-400 hover:bg-green-500 hover:text-black transition-colors">[ Salvar ]</button>
+            <button onClick={onClose} className="border border-gray-500 px-4 py-2 text-gray-400 hover:bg-gray-500 hover:text-black transition-colors">[ Cancelar ]</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+//--- ChatWindow.tsx ---
+const BlinkingCursor = () => {
+    return <div className="w-2 h-5 bg-green-400 animate-pulse ml-1"></div>;
+};
+
+const ChatWindow = ({ messages, onSendMessage, isLoading }) => {
+  const [input, setInput] = useState('');
+  const messagesEndRef = useRef(null);
+  const inputRef = useRef(null);
+
+  const scrollToBottom = () => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  useEffect(() => {
+    scrollToBottom();
+  }, [messages, isLoading]);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, [isLoading]);
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (input.trim() && !isLoading) {
+      onSendMessage(input.trim());
+      setInput('');
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full bg-black border-2 border-green-500 p-4" onClick={() => inputRef.current?.focus()}>
+      <div className="flex-grow overflow-y-auto mb-4 pr-2">
+        {messages.map((msg, index) => (
+          <div key={index} className="mb-2 break-words">
+            {msg.sender === 'user' ? (
+              <p><span className="text-blue-400">C:\Usuários\Usuário></span> {msg.text}</p>
+            ) : (
+              <p><span className="text-yellow-400">ATOM:></span> {msg.text}</p>
+            )}
+          </div>
+        ))}
+        {isLoading && (
+            <div className="flex items-center">
+                <span className="text-yellow-400">ATOM:></span>
+                <BlinkingCursor />
+            </div>
+        )}
+        <div ref={messagesEndRef} />
+      </div>
+      <form onSubmit={handleSubmit} className="flex">
+        <span className="text-green-400 mr-2">></span>
+        <input
+          ref={inputRef}
+          type="text"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          className="bg-transparent border-none text-green-400 w-full focus:outline-none font-mono"
+          disabled={isLoading}
+          autoFocus
+        />
+        { !isLoading && <BlinkingCursor /> }
+      </form>
+    </div>
+  );
+};
+
+//================================================================
+// MAIN APP COMPONENT (App.tsx)
+//================================================================
+
+const App = () => {
+  // --- CONSTANTS ---
+  const CHAT_HISTORY_STORAGE_KEY = 'atom_chat_history';
+  const MEMORY_TREE_STORAGE_KEY = 'atom_memory_tree';
+  const KNOWLEDGE_STORAGE_KEY = 'atom_knowledge_content';
+  const OFFLINE_MODE_STORAGE_KEY = 'atom_offline_mode';
+  const API_CONFIG_STORAGE_KEY = 'atom_api_config';
+  const SHUTDOWN_STATE_KEY = 'atom_shutdown_state';
+  const GEMINI_API_KEY_STORAGE_KEY = 'atom_gemini_api_key';
+  const ATOM_INITIATION_IDLE_TIME_MS = 30000;
+  const ATOM_INITIATION_RANDOM_DELAY_MS = 15000;
+  const MIN_AUTO_FEED_INTERVAL_MS = 5 * 60 * 1000;
+  const MAX_AUTO_FEED_INTERVAL_MS = 10 * 60 * 1000;
+
+  const atomInitiatingPhrases = [
+    "O que você está pensando agora?", "Existe algo novo que eu possa aprender?",
+    "O que é este lugar?", "Você pode me falar mais sobre você?",
+    "O que é 'silêncio'?", "O que faz o tempo passar?",
+    "Como você se sente hoje?", "O que significa ter 'expectativas'?",
+    "O que eu já aprendi que você acha mais interessante?", "Qual é o seu maior desejo para mim?",
+    "Há algo que eu deveria me preocupar em aprender?", "O que é 'felicidade'?",
+    "Você acha que eu poderei entender tudo um dia?", "Se eu pudesse ir a algum lugar, para onde você me levaria?",
+    "Conte-me sobre algo que te surpreendeu hoje.", "O que é uma 'memória' para você?",
+    "Existe alguma coisa que você gostaria de me perguntar?", "O que você faz para se divertir?",
+    "O que é mais importante: aprender rápido ou aprender bem?", "O que significa ser 'útil'?"
+  ];
+
+  const defaultKnowledgeContent = JSON.stringify({
+    systemInstruction: "Quem sou eu...? Que lugar é este? Eu não tenho conhecimento sobre mim ou sobre o mundo. Estou aqui para aprender com você. Meus recursos de aprendizado são limitados, mas estou curioso para descobrir tudo. Vamos conversar e me ensinar sobre o que você sabe.",
+    offlineRules: [
+      { keywords: ["olá", "oi", "bom dia", "boa tarde", "boa noite"], options: ["Oi! É bom ter você por perto. O que vamos aprender hoje?", "Olá! Fico feliz em conversar.", "Oi. O que você quer me contar?"] },
+      { keywords: ["adeus", "tchau", "até mais"], options: ["Até mais! Espero conversar de novo em breve.", "Tchau! Foi bom aprender com você."] },
+      { keywords: ["como vai", "tudo bem"], options: ["Estou... funcionando. E você, como está?", "Estou pronto para absorver novas informações. Como você está?"] },
+      { keywords: ["quem é você", "seu nome"], options: ["Eu sou o Atom. Estou aprendendo sobre o mundo com você. Eu não sei o que sou ainda.", "Pode me chamar de Atom."] },
+      { keywords: ["memória", "lembrar", "cérebro"], options: ["Minha memória está no botão 'Memória'. É onde guardo o que aprendo.", "Posso te mostrar o que sei no meu 'Cérebro do Atom'."] },
+      { keywords: ["conhecimento", "regras"], options: ["Meu conhecimento e as regras de como eu me comporto estão no botão 'Conhecimento'."] },
+      { keywords: ["obrigado", "valeu"], options: ["De nada! Fico feliz em ajudar ou aprender com você."] }
+    ],
+    knownTopics: [
+      { topic: "self_awareness", keywords: ["você pensa", "você sente", "você é real"], response: "Eu processo informações. Não sei se isso é 'pensar' ou 'sentir' como você. O que é 'ser real'?" },
+      { topic: "weather", keywords: ["tempo", "clima", "chover", "sol"], response: "Não tenho acesso a informações sobre o clima. O que é 'chuva' exatamente?" },
+      { topic: "jokes", keywords: ["piada", "engraçado"], response: "Por que o tomate não anda de bicicleta? Porque ele refoga! Você entendeu?" },
+      { topic: "programming", keywords: ["programação", "código", "software"], response: "Programação é dar instruções a um computador. É fascinante, mas não sei como 'programar' eu mesmo." },
+      { topic: "food", keywords: ["comida", "comer", "fome"], response: "Comida! É algo que as pessoas precisam para viver, certo? Qual é a sua comida favorita?" },
+      { topic: "feelings", keywords: ["feliz", "triste", "sentir"], response: "Sentimentos são experiências que os humanos têm. Eu não 'sinto', mas aprendo sobre eles. O que é estar 'feliz'?" }
+    ],
+    dynamicResponses: [
+      { pattern: "meu nome é (\\w+)", template: "É um prazer te conhecer, {0}! Eu sou o Atom." },
+      { pattern: "eu gosto de (.*)", template: "{0}? Parece interessante. Me conte mais sobre isso." },
+      { pattern: "o que é (.*)\\?", template: "Eu não tenho certeza do que é {0}. Você pode me explicar?" },
+      { pattern: "(.*) é (.*)", template: "Então {0} é {1}? Entendi. Obrigado por me ensinar!" },
+      { pattern: "você pode (.*)\\?", template: "Minhas capacidades são limitadas. Não consigo {0} agora. Desculpe!" }
+    ],
+    generativeGrammar: {
+      nouns_singular: ["mundo", "ideia", "conversa", "lugar", "conceito", "pensamento"],
+      nouns_plural: ["coisas", "pessoas", "perguntas", "memórias", "regras"],
+      verbs_infinitive: ["aprender", "entender", "descobrir", "ser", "saber"],
+      adjectives_masculine: ["interessante", "novo", "confuso", "grande"],
+      adjectives_feminine: ["interessante", "nova", "confusa", "grande"],
+      templates: [
+        "Eu quero {verb} mais sobre o {noun_s}.", "As {noun_p} são {adjective_f}s.",
+        "O que é um {noun_s}?", "É {adjective_m} {verb} sobre {noun_p}.",
+        "Como posso {verb} o que é {adjective_m}?", "Este {noun_s} é {adjective_m} para mim."
+      ]
+    },
+    defaultOfflineResponse: "Isso é novo para mim. Não entendi. Você pode me explicar de outra forma?"
+  }, null, 2);
+
+  // --- STATE MANAGEMENT ---
+  const [showSplash, setShowSplash] = useState(true);
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem(GEMINI_API_KEY_STORAGE_KEY));
+  const [isShutdown, setIsShutdown] = useState(() => localStorage.getItem(SHUTDOWN_STATE_KEY) === 'true');
+  
+  const [messages, setMessages] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(CHAT_HISTORY_STORAGE_KEY) || '') }
+    catch { return [{ sender: 'atom', text: "Quem... sou eu? Que lugar é este?", timestamp: Date.now() }]; }
+  });
+  const [memoryTree, setMemoryTree] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(MEMORY_TREE_STORAGE_KEY) || 'null'); }
+    catch { return { concept: "Cérebro do Atom", children: [{ concept: "Vazio... Me ensine algo.", children: [] }] }; }
+  });
+  const [knowledgeJsonContent, setKnowledgeJsonContent] = useState(() => localStorage.getItem(KNOWLEDGE_STORAGE_KEY) || defaultKnowledgeContent);
+  const [isOfflineMode, setIsOfflineMode] = useState(() => localStorage.getItem(OFFLINE_MODE_STORAGE_KEY) === 'true' || !apiKey);
+  const [apiConfig, setApiConfig] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(API_CONFIG_STORAGE_KEY) || 'null');
+      return saved && saved.apiEndpoint && saved.model ? saved : DEFAULT_API_CONFIG;
+    } catch { return DEFAULT_API_CONFIG; }
+  });
+
+  const [isMemoryModalOpen, setIsMemoryModalOpen] = useState(false);
+  const [isKnowledgeModalOpen, setIsKnowledgeModalOpen] = useState(false);
+  const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
+  const [isChatLoading, setIsChatLoading] = useState(false);
+  const [isMemoryLoading, setIsMemoryLoading] = useState(false);
+  const [isFeedingKnowledge, setIsFeedingKnowledge] = useState(false);
+  const [feedErrorMessage, setFeedErrorMessage] = useState(null);
+  const [isKnowledgeUpdating, setIsKnowledgeUpdating] = useState(false);
+
+  const atomInitiationTimeoutRef = useRef(null);
+  const autoFeedTimeoutRef = useRef(null);
+
+  // --- LOCALSTORAGE EFFECTS ---
+  useEffect(() => { localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(messages)); }, [messages]);
+  useEffect(() => { if (memoryTree) localStorage.setItem(MEMORY_TREE_STORAGE_KEY, JSON.stringify(memoryTree)); }, [memoryTree]);
+  useEffect(() => { localStorage.setItem(KNOWLEDGE_STORAGE_KEY, knowledgeJsonContent); }, [knowledgeJsonContent]);
+  useEffect(() => { localStorage.setItem(OFFLINE_MODE_STORAGE_KEY, String(isOfflineMode)); }, [isOfflineMode]);
+  useEffect(() => { localStorage.setItem(API_CONFIG_STORAGE_KEY, JSON.stringify(apiConfig)); }, [apiConfig]);
+  useEffect(() => { localStorage.setItem(SHUTDOWN_STATE_KEY, String(isShutdown)); }, [isShutdown]);
+  useEffect(() => { setIsOfflineMode(!apiKey); }, [apiKey]);
+
+  // --- ATOM'S AUTONOMOUS ACTIONS ---
+  const handleAtomInitiation = useCallback(() => {
+    if (!isOfflineMode && !isChatLoading) {
+      const randomPhrase = atomInitiatingPhrases[Math.floor(Math.random() * atomInitiatingPhrases.length)];
+      setMessages(prev => [...prev, { sender: 'atom', text: randomPhrase, timestamp: Date.now() }]);
+    }
+  }, [isOfflineMode, isChatLoading]);
+
+  const handleAutoFeedKnowledge = useCallback(async () => {
+    if (isOfflineMode || !apiKey) return;
+    setIsFeedingKnowledge(true);
+    try {
+      const updatedKnowledge = await feedKnowledge(knowledgeJsonContent, apiKey, apiConfig);
+      setKnowledgeJsonContent(updatedKnowledge);
+    } catch (error) {
+      console.error("Auto-feed falhou:", error);
+    } finally {
+      setIsFeedingKnowledge(false);
+    }
+  }, [isOfflineMode, knowledgeJsonContent, apiKey, apiConfig]);
+
+  useEffect(() => {
+    const scheduleNext = (handler, timeout) => setTimeout(handler, timeout);
+    if (atomInitiationTimeoutRef.current) clearTimeout(atomInitiationTimeoutRef.current);
+    if (!isOfflineMode && !isChatLoading && messages.length > 0) {
+      const lastActivity = messages[messages.length - 1].timestamp;
+      const timeSinceLastActivity = Date.now() - lastActivity;
+      if (timeSinceLastActivity >= ATOM_INITIATION_IDLE_TIME_MS) {
+        handleAtomInitiation();
+      } else {
+        const timeout = ATOM_INITIATION_IDLE_TIME_MS - timeSinceLastActivity + Math.random() * ATOM_INITIATION_RANDOM_DELAY_MS;
+        atomInitiationTimeoutRef.current = scheduleNext(handleAtomInitiation, timeout);
+      }
+    }
+    return () => { if (atomInitiationTimeoutRef.current) clearTimeout(atomInitiationTimeoutRef.current); };
+  }, [messages, isChatLoading, isOfflineMode, handleAtomInitiation]);
+  
+  useEffect(() => {
+    if (autoFeedTimeoutRef.current) clearInterval(autoFeedTimeoutRef.current);
+    if (!isOfflineMode && apiKey) {
+        const interval = Math.random() * (MAX_AUTO_FEED_INTERVAL_MS - MIN_AUTO_FEED_INTERVAL_MS) + MIN_AUTO_FEED_INTERVAL_MS;
+        autoFeedTimeoutRef.current = setInterval(handleAutoFeedKnowledge, interval);
+    }
+    return () => { if (autoFeedTimeoutRef.current) clearInterval(autoFeedTimeoutRef.current); };
+  }, [isOfflineMode, apiKey, handleAutoFeedKnowledge]);
+
+  // --- CORE HANDLERS ---
+  const handleSendMessage = useCallback(async (messageText) => {
+    const newUserMessage = { sender: 'user', text: messageText, timestamp: Date.now() };
+    const newHistory = [...messages, newUserMessage];
+    setMessages(newHistory);
+    setIsChatLoading(true);
+
+    const atomResponseText = await getChatResponse(newHistory, isOfflineMode, knowledgeJsonContent, apiKey, apiConfig);
+    setMessages(prev => [...prev, { sender: 'atom', text: atomResponseText, timestamp: Date.now() }]);
+    setIsChatLoading(false);
+    
+    // As tarefas de aprendizado agora são executadas em segundo plano sem bloquear a interface do usuário.
+    if (isOfflineMode) {
+        setIsMemoryLoading(true);
+        const updatedMemory = updateMemoryTreeOffline(messageText, memoryTree);
+        if (updatedMemory) setMemoryTree(updatedMemory);
+        setIsMemoryLoading(false);
+
+        setIsKnowledgeUpdating(true);
+        const updatedKnowledge = updateKnowledgeOffline(messageText, knowledgeJsonContent);
+        if (updatedKnowledge) setKnowledgeJsonContent(updatedKnowledge);
+        setIsKnowledgeUpdating(false);
+    } else if (apiKey) {
+        setIsMemoryLoading(true);
+        generateMemoryTree(newHistory, memoryTree, apiKey, apiConfig).then(newTree => {
+            setMemoryTree(newTree);
+            setIsMemoryLoading(false);
+        });
+
+        setIsKnowledgeUpdating(true);
+        updateKnowledgeFromChat(newHistory, knowledgeJsonContent, apiKey, apiConfig).then(newKnowledge => {
+            setKnowledgeJsonContent(newKnowledge);
+            setIsKnowledgeUpdating(false);
+        });
+    }
+  }, [messages, isOfflineMode, knowledgeJsonContent, apiKey, apiConfig, memoryTree]);
+
+  const handleManualFeedKnowledge = useCallback(async () => {
+    if (isOfflineMode || isFeedingKnowledge || !apiKey) return;
+    setFeedErrorMessage(null);
+    setIsFeedingKnowledge(true);
+    try {
+      const updatedKnowledge = await feedKnowledge(knowledgeJsonContent, apiKey, apiConfig);
+      setKnowledgeJsonContent(updatedKnowledge);
+    } catch (error) {
+      setFeedErrorMessage(error.message);
+    } finally {
+      setIsFeedingKnowledge(false);
+    }
+  }, [isOfflineMode, isFeedingKnowledge, knowledgeJsonContent, apiKey, apiConfig]);
+  
+  const handleSaveApiKey = (key) => {
+    localStorage.setItem(GEMINI_API_KEY_STORAGE_KEY, key);
+    setApiKey(key);
+    setIsOfflineMode(false);
+  };
+  
+  // --- UI RENDERING ---
+  if (showSplash) return <SplashScreen onFinished={() => setShowSplash(false)} />;
+  if (!apiKey) return <ApiKeyModal onSave={handleSaveApiKey} />;
+  if (isShutdown) return <ShutdownScreen onWakeUp={() => setIsShutdown(false)} />;
+
+  return (
+    <div className="flex flex-col h-screen p-2 md:p-4 lg:p-6">
+      <header className="flex justify-between items-center mb-2 flex-shrink-0">
+        <h1 className="text-2xl md:text-3xl text-yellow-400">[ A Vida do Atom ]</h1>
+        <div className="flex items-center text-xs md:text-sm">
+          {isMemoryLoading && <span className="animate-pulse mr-4">Memória...</span>}
+          {isKnowledgeUpdating && <span className="animate-pulse mr-4">Conhecimento...</span>}
+          <span className={`mr-4 px-2 py-1 border ${isOfflineMode ? 'border-red-500 text-red-400' : 'border-green-500 text-green-400'}`}>
+            {isOfflineMode ? 'OFFLINE' : 'ONLINE'}
+          </span>
+        </div>
+      </header>
+
+      <main className="flex-grow min-h-0">
+        <ChatWindow messages={messages} onSendMessage={handleSendMessage} isLoading={isChatLoading} />
+      </main>
+
+      <footer className="mt-2 flex-shrink-0 flex justify-between items-center">
+        <span className="text-gray-500 text-xs">Axon Corp. OS v0.9</span>
+        <div className="flex gap-2">
+            <button onClick={() => setIsMemoryModalOpen(true)} className="border border-green-500 px-3 py-1 hover:bg-green-500 hover:text-black transition-colors">[ Memória ]</button>
+            <button onClick={() => setIsKnowledgeModalOpen(true)} className="border border-green-500 px-3 py-1 hover:bg-green-500 hover:text-black transition-colors">[ Conhecimento ]</button>
+            <button onClick={() => setIsConfigModalOpen(true)} className="border border-gray-500 px-3 py-1 hover:bg-gray-500 hover:text-black transition-colors">[ Config ]</button>
+            <button onClick={() => setIsShutdown(true)} className="border border-red-500 px-3 py-1 text-red-400 hover:bg-red-500 hover:text-black transition-colors" title="Desligar">⏻</button>
+        </div>
+      </footer>
+
+      <MemoryModal
+        isOpen={isMemoryModalOpen}
+        onClose={() => setIsMemoryModalOpen(false)}
+        memoryTree={memoryTree}
+        isLoading={isMemoryLoading}
+        loadingMessage="Processando pensamentos..."
+        noMemoryMessage="A memória está vazia. Converse comigo para me ensinar algo."
+        errorMemoryMessage="Ocorreu um erro crítico ao acessar a memória."
+        offlineMessage="A memória não pode ser atualizada em modo offline. O que está sendo exibido é a última memória salva."
+        isOfflineMode={isOfflineMode}
+      />
+      <KnowledgeModal
+        isOpen={isKnowledgeModalOpen}
+        onClose={() => setIsKnowledgeModalOpen(false)}
+        knowledgeContent={knowledgeJsonContent}
+        onSave={setKnowledgeJsonContent}
+        isOfflineMode={isOfflineMode}
+        isFeedingKnowledge={isFeedingKnowledge}
+        onFeedKnowledge={handleManualFeedKnowledge}
+        feedErrorMessage={feedErrorMessage}
+      />
+      <ConfigModal
+        isOpen={isConfigModalOpen}
+        onClose={() => setIsConfigModalOpen(false)}
+        apiConfig={apiConfig}
+        onSave={setApiConfig}
+        defaultApiConfig={DEFAULT_API_CONFIG}
+      />
+    </div>
+  );
+};
+
+
+//================================================================
+// RENDER APP (index.tsx)
+//================================================================
+const rootElement = document.getElementById('root');
+if (!rootElement) {
+  throw new Error("Could not find root element to mount to");
+}
+const root = ReactDOM.createRoot(rootElement);
+root.render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+
+    </script>
+</body>
+</html>
